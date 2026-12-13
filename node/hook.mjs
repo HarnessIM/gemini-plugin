@@ -1,4 +1,4 @@
-import { mkdirSync as mkdirSync7 } from "node:fs";
+import { mkdirSync as mkdirSync8 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
@@ -510,7 +510,7 @@ function loadConfig(env) {
   };
 }
 
-var VERSION = "0.16.28";
+var VERSION = "0.16.31";
 var PLUGIN_HEADER = "X-HarnessIM-Plugin";
 var PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 function loadDepsConfig(deps) {
@@ -986,8 +986,10 @@ function pointerPath(dataDir, pid) {
   return join3(dataDir, "by-pid", `${pid}.json`);
 }
 function processStart(pid) {
-  if (process.platform === "win32")
-    return;
+  if (process.platform === "win32") {
+    const start = windowsProcesses().get(pid)?.start;
+    return start === undefined ? undefined : `win:${start}`;
+  }
   try {
     const stat = readFileSync2(`/proc/${pid}/stat`, "utf8");
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
@@ -1011,11 +1013,12 @@ function processStart(pid) {
 function parseProcessTable(text) {
   const table = new Map;
   for (const line of text.split(/\r?\n/)) {
-    const m = /^(\d+),(\d+),(.+)$/.exec(line.trim());
+    const m = /^(\d+),(\d+),(.+?)(?:,(\d*))?$/.exec(line.trim());
     if (m)
       table.set(Number(m[1]), {
         ppid: Number(m[2]),
-        name: m[3].trim()
+        name: m[3].trim(),
+        ...m[4] ? { start: m[4] } : {}
       });
   }
   return table;
@@ -1040,7 +1043,7 @@ function windowsProcesses() {
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      "Get-CimInstance Win32_Process | ForEach-Object { '{0},{1},{2}' -f $_.ProcessId,$_.ParentProcessId,$_.Name }"
+      "Get-CimInstance Win32_Process | ForEach-Object { '{0},{1},{2},{3}' -f $_.ProcessId,$_.ParentProcessId,$_.Name,$_.CreationDate.Ticks }"
     ], {
       encoding: "utf8",
       timeout: 4000,
@@ -1095,6 +1098,8 @@ function claudePid(env, chain, nameOf = processName) {
     return fromEnv;
   for (const pid of chain) {
     const name = nameOf(pid)?.toLowerCase();
+    if (name === "powershell.exe" || name === "pwsh.exe")
+      continue;
     if (name === undefined || !SHIM_NAMES.has(name))
       return pid;
   }
@@ -1505,7 +1510,7 @@ import {
 import { homedir } from "node:os";
 import { dirname as dirname2, join as join5 } from "node:path";
 import { fileURLToPath } from "node:url";
-var VERSION2 = "0.4.5";
+var VERSION2 = "0.4.6";
 var CLIENT_VERSION = `gemini/${VERSION2}`;
 var PLUGIN_HEADER2 = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -1654,9 +1659,9 @@ function boundOnHandAddedNotice2(toolName, found) {
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync as existsSync3, mkdirSync as mkdirSync6, rmSync as rmSync3 } from "node:fs";
+import { existsSync as existsSync3, mkdirSync as mkdirSync7, rmSync as rmSync3 } from "node:fs";
 
-import { basename, isAbsolute, join as join8, relative, resolve as resolve2, sep } from "node:path";
+import { basename, isAbsolute, join as join9, relative, resolve as resolve2, sep } from "node:path";
 
 var COMMAND_TOOLS = new Set(["Bash", "PowerShell"]);
 
@@ -1684,6 +1689,20 @@ var READ_TOOLS = new Set([
   "tools_documentation"
 ]);
 
+import { createHash } from "node:crypto";
+import {
+  chmodSync as chmodSync2,
+  closeSync as closeSync2,
+  fchmodSync,
+  fstatSync as fstatSync2,
+  mkdirSync as mkdirSync5,
+  openSync as openSync2,
+  readFileSync as readFileSync3,
+  writeFileSync as writeFileSync3,
+  writeSync
+} from "node:fs";
+import { join as join7 } from "node:path";
+var DEBUG_FILE = "prompts-debug.log";
 var DEBUG_MAX_BYTES = 512 * 1024;
 var KEYS = new Set([
   "event",
@@ -1715,36 +1734,34 @@ var KEYS = new Set([
   "request_sent",
   "file"
 ]);
-
-import {
-  chmodSync as chmodSync2,
-  closeSync as closeSync2,
-  fstatSync as fstatSync2,
-  fchmodSync,
-  mkdirSync as mkdirSync5,
-  openSync as openSync2,
-  readFileSync as readFileSync3,
-  readSync as readSync2,
-  writeFileSync as writeFileSync3,
-  writeSync
-} from "node:fs";
-import { join as join7 } from "node:path";
-var LOG_FILE = "waiting.log";
-var LOG_MAX_BYTES = 256 * 1024;
-var TOOL_TEXT = /^[A-Za-z0-9_.:-]{1,64}$/;
-var TRANSCRIPT_HEAD_BYTES = 16 * 1024;
-var traces = new WeakMap;
-var safeTool = (tool) => typeof tool === "string" && TOOL_TEXT.test(tool) ? tool : undefined;
-function appendWaitingLog(dataDir, line) {
+var SAFE = /^[A-Za-z0-9_.:~-]{0,64}$/;
+var debugOn = (env) => (env.HARNESSIM_DEBUG ?? "").split(",").map((s) => s.trim().toLowerCase()).includes("prompts");
+var shortHash = (secret) => secret === undefined || secret === "" ? undefined : createHash("sha256").update(secret).digest("hex").slice(0, 8);
+function clean2(fields) {
+  const out = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (!KEYS.has(key) || value === undefined)
+      continue;
+    out[key] = typeof value === "string" ? SAFE.test(value) ? value : "[redacted]" : typeof value === "number" ? Number.isFinite(value) ? value : -1 : value;
+  }
+  return out;
+}
+function dbg(deps, step, fields = {}) {
+  if (!debugOn(deps.env))
+    return;
   try {
-    mkdirSync5(dataDir, { recursive: true, mode: 448 });
-    const path = join7(dataDir, LOG_FILE);
+    mkdirSync5(deps.dataDir, { recursive: true, mode: 448 });
+    const path = join7(deps.dataDir, DEBUG_FILE);
     const fd = openSync2(path, "a", 384);
     try {
       fchmodSync(fd, 384);
-      if (fstatSync2(fd).size >= LOG_MAX_BYTES)
+      if (fstatSync2(fd).size >= DEBUG_MAX_BYTES)
         rotate(path);
-      writeSync(fd, `${JSON.stringify(line)}
+      writeSync(fd, `${JSON.stringify({
+        at: new Date(deps.now?.() ?? Date.now()).toISOString(),
+        step: SAFE.test(step) ? step : "[redacted]",
+        ...clean2(fields)
+      })}
 `);
     } finally {
       closeSync2(fd);
@@ -1760,12 +1777,56 @@ function rotate(path) {
   chmodSync2(path, 384);
 }
 
+import {
+  chmodSync as chmodSync3,
+  closeSync as closeSync3,
+  fstatSync as fstatSync3,
+  fchmodSync as fchmodSync2,
+  mkdirSync as mkdirSync6,
+  openSync as openSync3,
+  readFileSync as readFileSync4,
+  readSync as readSync2,
+  writeFileSync as writeFileSync4,
+  writeSync as writeSync2
+} from "node:fs";
+import { join as join8 } from "node:path";
+var LOG_FILE = "waiting.log";
+var LOG_MAX_BYTES = 256 * 1024;
+var TOOL_TEXT = /^[A-Za-z0-9_.:-]{1,64}$/;
+var TRANSCRIPT_HEAD_BYTES = 16 * 1024;
+var traces = new WeakMap;
+var safeTool = (tool) => typeof tool === "string" && TOOL_TEXT.test(tool) ? tool : undefined;
+function appendWaitingLog(dataDir, line) {
+  try {
+    mkdirSync6(dataDir, { recursive: true, mode: 448 });
+    const path = join8(dataDir, LOG_FILE);
+    const fd = openSync3(path, "a", 384);
+    try {
+      fchmodSync2(fd, 384);
+      if (fstatSync3(fd).size >= LOG_MAX_BYTES)
+        rotate2(path);
+      writeSync2(fd, `${JSON.stringify(line)}
+`);
+    } finally {
+      closeSync3(fd);
+    }
+  } catch {}
+}
+function rotate2(path) {
+  const text = readFileSync4(path, "utf8");
+  const tail = text.slice(Math.floor(text.length / 2));
+  const cut = tail.indexOf(`
+`);
+  writeFileSync4(path, cut === -1 ? "" : tail.slice(cut + 1), { mode: 384 });
+  chmodSync3(path, 384);
+}
+
 var SUMMARY_MAX2 = 80;
 var WAITING_GRACE_S = 60;
 var CLEAR_BUDGET_MS = 800;
 var NOTICE_BUDGET_MS = 5000;
-var waitingDir = (dataDir) => join8(dataDir, "waiting");
-var waitingPath = (dataDir, sessionId, agent) => join8(waitingDir(dataDir), agent === undefined ? `${sanitizeId(sessionId)}.json` : `${sanitizeId(sessionId)}~${sanitizeId(agent)}.json`);
+var waitingDir = (dataDir) => join9(dataDir, "waiting");
+var waitingPath = (dataDir, sessionId, agent) => join9(waitingDir(dataDir), agent === undefined ? `${sanitizeId(sessionId)}.json` : `${sanitizeId(sessionId)}~${sanitizeId(agent)}.json`);
 function redact(text) {
   return text.replace(/\b([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|\S+)/g, "$1=…").replace(/(--?[A-Za-z0-9_-]*(?:token|secret|passw(?:or)?d|key|auth)[A-Za-z0-9_-]*)(\s+)(\S+)/gi, "$1$2…").replace(/\b((?:proxy-)?authorization|cookie|x-api-key)\s*:\s*[^'"\n]*/gi, "$1: …").replace(/\b(bearer|basic)\s+[^\s'"…]+/gi, "$1 …").replace(/\b(\w+:\/\/)[^\s/@:]+:[^\s/@]+@/g, "$1…@").replace(/\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|glpat|xox[abpros]|hk|wt|hst|AKIA|ASIA|AIza|ya29|eyJ)[-_.A-Za-z0-9]{8,}/g, "…").replace(/[A-Fa-f0-9]{24,}/g, "…").replace(/(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[A-Za-z])[A-Za-z0-9+_-]{32,}={0,2}/g, "…");
 }
@@ -1809,7 +1870,7 @@ function readWait(deps, sessionId) {
   return readJson(waitingPath(deps.dataDir, sessionId));
 }
 function writeWait(deps, sessionId, file) {
-  mkdirSync6(waitingDir(deps.dataDir), { recursive: true, mode: 448 });
+  mkdirSync7(waitingDir(deps.dataDir), { recursive: true, mode: 448 });
   writeJsonAtomic(waitingPath(deps.dataDir, sessionId), file);
 }
 function log(deps, event, sessionId, status, options) {
@@ -1872,7 +1933,13 @@ function onNotification(input, deps, launch) {
   const sessionId = sessionIdOf(input.session_id);
   if (sessionId === undefined || input.notification_type !== "ToolPermission")
     return;
+  dbg(deps, "hook", {
+    event: "Notification",
+    session: sessionId.slice(0, 64),
+    kind: "permission"
+  });
   if (!isBound(deps, sessionId)) {
+    dbg(deps, "permission_skip", { reason: "unbound" });
     log(deps, "Notification", sessionId, "skipped:unbound", { bound: false });
     return;
   }
@@ -1886,6 +1953,14 @@ function onNotification(input, deps, launch) {
     ...summary === undefined ? {} : { summary },
     ...tools === undefined ? {} : { tools, tool: tools[0] }
   });
+  dbg(deps, "wait_file_written", {
+    kind: "permission",
+    has_tool: tools !== undefined,
+    tool: safeTool(tools?.[0]),
+    has_nonce: true,
+    nonce_sha: shortHash(id),
+    grace_s: graceSeconds(deps)
+  });
   log(deps, "Notification", sessionId, "noted", {
     tool: tools?.[0],
     hadRequest: true
@@ -1896,8 +1971,20 @@ function armIdle(input, deps, launch) {
   const sessionId = sessionIdOf(input.session_id);
   if (sessionId === undefined || !isBound(deps, sessionId))
     return;
+  dbg(deps, "hook", {
+    event: "AfterAgent",
+    session: sessionId.slice(0, 64),
+    kind: "idle"
+  });
   const id = randomUUID();
   writeWait(deps, sessionId, { id, kind: "idle", at: nowIso(deps) });
+  dbg(deps, "wait_file_written", {
+    kind: "idle",
+    has_tool: false,
+    has_nonce: true,
+    nonce_sha: shortHash(id),
+    grace_s: graceSeconds(deps)
+  });
   log(deps, "AfterAgent", sessionId, "noted", {});
   launch(sessionId, id);
 }
@@ -1933,7 +2020,18 @@ async function clearWaiting(input, deps) {
     return;
   const event = input.hook_event_name ?? "unknown";
   const file = readWait(deps, sessionId);
+  dbg(deps, "clear", {
+    event,
+    session: sessionId.slice(0, 64),
+    tool: safeTool(input.tool_name),
+    kind: file?.kind,
+    told: file?.told === true
+  });
   if (event === "AfterTool" && file?.kind === "permission" && file.tools !== undefined && input.tool_name !== undefined && !file.tools.includes(input.tool_name)) {
+    dbg(deps, "clear_skip", {
+      reason: "other_tool",
+      tool: safeTool(input.tool_name)
+    });
     log(deps, event, sessionId, "skipped:other_tool", {
       tool: input.tool_name
     });
@@ -1953,11 +2051,23 @@ async function clearWaiting(input, deps) {
 }
 async function graceRun(sessionId, waitId, deps, sleep = realSleep) {
   const first = readWait(deps, sessionId);
-  if (first === undefined || first.id !== waitId || first.told === true)
+  if (first === undefined || first.id !== waitId || first.told === true) {
+    dbg(deps, "notice_skip", {
+      reason: first === undefined ? "no_wait_file" : first.told === true ? "already_told" : "superseded"
+    });
     return;
+  }
+  dbg(deps, "grace", {
+    kind: first.kind,
+    grace_s: graceSeconds(deps),
+    nonce_sha: shortHash(waitId)
+  });
   await sleep(graceSeconds(deps) * 1000);
   const still = readWait(deps, sessionId);
   if (still === undefined || still.id !== waitId || still.told === true) {
+    dbg(deps, "notice_skip", {
+      reason: still === undefined ? "cleared_during_grace" : still.told === true ? "told_during_grace" : "superseded"
+    });
     log(deps, "grace", sessionId, "skipped:moved_on", {});
     return;
   }
@@ -1966,6 +2076,12 @@ async function graceRun(sessionId, waitId, deps, sleep = realSleep) {
     kind: still.kind,
     ...still.summary === undefined ? {} : { summary: still.summary }
   }, NOTICE_BUDGET_MS);
+  dbg(deps, "notice_sent", {
+    kind: still.kind,
+    tool: safeTool(still.tool),
+    outcome: sent.ok ? "taken" : "not_taken",
+    status: String(sent.status).replace(/[^A-Za-z0-9_.:~-]/g, "_")
+  });
   log(deps, "grace", sessionId, sent.status, {
     tool: still.tool,
     hadRequest: still.kind === "permission"
@@ -1975,8 +2091,10 @@ async function graceRun(sessionId, waitId, deps, sleep = realSleep) {
   const now = readWait(deps, sessionId);
   if (now?.id === waitId)
     writeWait(deps, sessionId, { ...now, told: true });
-  else if (now === undefined)
+  else if (now === undefined) {
+    dbg(deps, "notice_skip", { reason: "moved_on" });
     await post(deps, sessionId, { waiting: false }, CLEAR_BUDGET_MS);
+  }
 }
 function spawnGrace(entryFile, cwd, sessionId, waitId) {
   const child = spawn(process.execPath, [entryFile, "waiting-grace", sessionId, waitId], {
@@ -2259,7 +2377,7 @@ async function run() {
   const home = homedir3();
   const dataDir = dataDirectory(env, home);
   try {
-    mkdirSync7(dataDir, { recursive: true, mode: 448 });
+    mkdirSync8(dataDir, { recursive: true, mode: 448 });
   } catch {}
   if (entry === "waiting-grace") {
     const session = sessionIdOf(process.argv[3]);

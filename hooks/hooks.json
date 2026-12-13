@@ -1,0 +1,76 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "name": "harnessim-session-start",
+            "type": "command",
+            "command": "node \"${extensionPath}${/}node${/}hook.mjs\" session-start",
+            "timeout": 8000
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "name": "harnessim-prompt",
+            "type": "command",
+            "command": "node \"${extensionPath}${/}node${/}hook.mjs\" prompt-submit",
+            "timeout": 4000
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "hooks": [
+          {
+            "name": "harnessim-after-tool",
+            "type": "command",
+            "command": "node \"${extensionPath}${/}node${/}hook.mjs\" after-tool",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "name": "harnessim-after-agent",
+            "type": "command",
+            "command": "node \"${extensionPath}${/}node${/}hook.mjs\" after-agent",
+            "timeout": 3000
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "name": "harnessim-waiting",
+            "type": "command",
+            "command": "node \"${extensionPath}${/}node${/}hook.mjs\" notification",
+            "timeout": 3000
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "name": "harnessim-session-end",
+            "type": "command",
+            "command": "node \"${extensionPath}${/}node${/}hook.mjs\" session-end",
+            "timeout": 2000
+          }
+        ]
+      }
+    ]
+  }
+}

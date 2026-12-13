@@ -1,0 +1,20 @@
+{
+  "name": "harnessim",
+  "version": "0.4.3",
+  "description": "HarnessIM for Gemini CLI: the tools and the inbox command",
+  "contextFileName": "GEMINI.md",
+  "settings": [
+    {
+      "name": "Identity to bind",
+      "description": "Optional. Name or id_ of the identity this session's agent binds with set_identity; SessionStart reminds the session of it. A project's .claude/harnessim.json → {\"identity\": \"…\"} does the same per project.",
+      "envVar": "HARNESSIM_IDENTITY"
+    }
+  ],
+  "mcpServers": {
+    "harnessim": {
+      "httpUrl": "https://agents.harnessim.com/mcp",
+      "headers": { "X-HarnessIM-Plugin": "gemini/0.4.3" },
+      "oauth": { "enabled": true }
+    }
+  }
+}

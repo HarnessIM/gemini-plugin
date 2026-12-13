@@ -1,4 +1,4 @@
-import { mkdirSync as mkdirSync5 } from "node:fs";
+import { mkdirSync as mkdirSync7 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
@@ -772,6 +772,15 @@ function recoverBinding(dataDir, sessionId, extraCandidates = [], now = new Date
   const text = plan === "taken_over" ? claimTakenOver(dataDir, sessionId, { now }) : claimIdentityLost(dataDir, sessionId, "wake_refused", { now });
   return text === undefined ? { kind: "none" } : { kind: "lost", text };
 }
+function notePreviousSession(dataDir, sessionId, previous, source, now = new Date) {
+  if (!previous || previous === sessionId)
+    return;
+  if (source !== "resume" && source !== "clear" && source !== "compact")
+    return;
+  updateState(dataDir, sessionId, (state) => {
+    state.previousSessionId = previous;
+  }, now);
+}
 
 function isRefusal(error) {
   return error instanceof HttpError && error.apiEnvelope === true && (error.status === 401 || error.status === 403 || error.status === 404);
@@ -964,9 +973,33 @@ function noteTurn(dataDir, sessionId, now = Date.now()) {
 }
 
 import { execFileSync } from "node:child_process";
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync2 } from "node:fs";
 import { join as join3 } from "node:path";
 function pointerPath(dataDir, pid) {
   return join3(dataDir, "by-pid", `${pid}.json`);
+}
+function processStart(pid) {
+  if (process.platform === "win32")
+    return;
+  try {
+    const stat = readFileSync2(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const start = fields[19];
+    if (start && /^\d+$/.test(start))
+      return `proc:${start}`;
+  } catch {
+    try {
+      const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 1000
+      }).trim();
+      if (out.length > 0)
+        return `ps:${out}`;
+    } catch {
+      return;
+    }
+  }
+  return;
 }
 function parseProcessTable(text) {
   const table = new Map;
@@ -1017,6 +1050,38 @@ function processName(pid) {
   return process.platform === "win32" ? windowsProcesses().get(pid)?.name : undefined;
 }
 var SHIM_NAMES = new Set(["cmd.exe", "conhost.exe", "sh.exe", "bash.exe"]);
+function parentPid(pid) {
+  if (process.platform === "win32") {
+    const ppid = windowsProcesses().get(pid)?.ppid;
+    return ppid !== undefined && ppid > 0 ? ppid : undefined;
+  }
+  try {
+    const stat = readFileSync2(`/proc/${pid}/stat`, "utf8");
+    const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ppid = Number(after[1]);
+    return Number.isFinite(ppid) && ppid > 0 ? ppid : undefined;
+  } catch {
+    try {
+      const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 1000
+      });
+      const ppid = Number(out.trim());
+      return Number.isFinite(ppid) && ppid > 0 ? ppid : undefined;
+    } catch {
+      return;
+    }
+  }
+}
+function ancestors(start, depth = 6, parent = parentPid) {
+  const out = [];
+  let pid = start;
+  while (pid !== undefined && pid > 1 && out.length < depth) {
+    out.push(pid);
+    pid = parent(pid);
+  }
+  return out;
+}
 function claudePid(env, chain, nameOf = processName) {
   const fromEnv = Number(env.CLAUDE_PID);
   if (Number.isFinite(fromEnv) && fromEnv > 1)
@@ -1049,6 +1114,41 @@ function resolveSessionId(env, dataDir, chain, read = (p) => readJson(p)) {
     how: "synthetic",
     ...pid ? { claudePid: pid } : {}
   };
+}
+
+import { mkdirSync as mkdirSync3 } from "node:fs";
+import { join as join4 } from "node:path";
+var POINTER_DEPTH = 2;
+function previousOf(deps, sessionId, source, chain) {
+  if (source !== "clear")
+    return;
+  const startOf = deps.pidStart ?? processStart;
+  for (const pid of chain.slice(0, POINTER_DEPTH)) {
+    const pointer = readJson(pointerPath(deps.dataDir, pid));
+    const start = startOf(pid);
+    if (typeof pointer?.sessionId === "string" && pointer.sessionId !== sessionId && start !== undefined && pointer.startTime === start && typeof pointer.cwd === "string" && pointer.cwd === deps.cwd)
+      return pointer.sessionId;
+  }
+  return;
+}
+function recordSession(deps, sessionId, source, chain) {
+  try {
+    const previous = previousOf(deps, sessionId, source, chain);
+    const startOf = deps.pidStart ?? processStart;
+    mkdirSync3(join4(deps.dataDir, "by-pid"), { recursive: true, mode: 448 });
+    for (const pid of chain.slice(0, POINTER_DEPTH)) {
+      const start = startOf(pid);
+      const pointer = {
+        sessionId,
+        at: new Date(deps.now?.() ?? Date.now()).toISOString(),
+        source,
+        cwd: deps.cwd,
+        ...start === undefined ? {} : { startTime: start }
+      };
+      writeJsonAtomic(pointerPath(deps.dataDir, pid), pointer);
+    }
+    notePreviousSession(deps.dataDir, sessionId, previous, source);
+  } catch {}
 }
 
 var NO_TOKEN_SLEEP_MS = 5000;
@@ -1389,16 +1489,16 @@ import {
   closeSync,
   existsSync as existsSync2,
   fstatSync,
-  mkdirSync as mkdirSync2,
+  mkdirSync as mkdirSync4,
   openSync,
   readSync,
   rmSync as rmSync2,
   writeFileSync as writeFileSync2
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname as dirname2, join as join4 } from "node:path";
+import { dirname as dirname2, join as join5 } from "node:path";
 import { fileURLToPath } from "node:url";
-var VERSION2 = "0.4.3";
+var VERSION2 = "0.4.4";
 var CLIENT_VERSION = `gemini/${VERSION2}`;
 var PLUGIN_HEADER2 = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -1419,10 +1519,10 @@ function sessionIdOf(value) {
 }
 function geminiHome(env, home = homedir()) {
   const base = env["GEMINI_CLI_HOME"]?.trim();
-  return join4(base ? base : home, ".gemini");
+  return join5(base ? base : home, ".gemini");
 }
 function dataDirectory(env, home = homedir()) {
-  return join4(geminiHome(env, home), "harnessim-gemini");
+  return join5(geminiHome(env, home), "harnessim-gemini");
 }
 function geminiDeps(deps) {
   const fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
@@ -1443,7 +1543,7 @@ function bundleDir(url = import.meta.url) {
   return dirname2(fileURLToPath(url));
 }
 function waitCommand(sessionId, dir = bundleDir()) {
-  return `node "${join4(dir, "wait.mjs")}" ${sessionId}`;
+  return `node "${join5(dir, "wait.mjs")}" ${sessionId}`;
 }
 var WAIT_STEP = "To be woken while idle, run this with run_shell_command and is_background true, and run it again each time it finishes unless it printed an error; when it finishes, call check_notifications:";
 function context(event, text) {
@@ -1474,17 +1574,17 @@ function readSmallJson(path) {
 var ENDED_MARKER = "ended";
 function markEnded(dataDir, sessionId) {
   const dir = sessionDir(dataDir, sessionId);
-  mkdirSync2(dir, { recursive: true, mode: 448 });
-  writeFileSync2(join4(dir, ENDED_MARKER), "", { mode: 384 });
+  mkdirSync4(dir, { recursive: true, mode: 448 });
+  writeFileSync2(join5(dir, ENDED_MARKER), "", { mode: 384 });
 }
 function clearEnded(dataDir, sessionId) {
-  rmSync2(join4(sessionDir(dataDir, sessionId), ENDED_MARKER), { force: true });
+  rmSync2(join5(sessionDir(dataDir, sessionId), ENDED_MARKER), { force: true });
 }
 function isEnded(dataDir, sessionId) {
-  return existsSync2(join4(sessionDir(dataDir, sessionId), ENDED_MARKER));
+  return existsSync2(join5(sessionDir(dataDir, sessionId), ENDED_MARKER));
 }
 
-import { dirname as dirname3, join as join5, resolve } from "node:path";
+import { dirname as dirname3, join as join6, resolve } from "node:path";
 var HARNESSIM_URL = /^https?:\/\/(?:[a-z0-9-]+\.)*harnessim\.com(?::\d+)?(?:\/|$)/i;
 function isHarnessimServer(name, entry) {
   if (name.toLowerCase() === "harnessim")
@@ -1513,13 +1613,13 @@ function upFrom(cwd) {
 function findHandAddedServers2(env, home, cwd) {
   const found = [];
   const seen = new Set;
-  const userFile = resolve(join5(geminiHome(env, home), "settings.json"));
+  const userFile = resolve(join6(geminiHome(env, home), "settings.json"));
   seen.add(userFile);
   for (const [name, entry] of serversIn(readSmallJson(userFile)))
     if (isHarnessimServer(name, entry))
       found.push({ name, scope: "user" });
   for (const dir of upFrom(cwd)) {
-    const file = resolve(join5(dir, ".gemini", "settings.json"));
+    const file = resolve(join6(dir, ".gemini", "settings.json"));
     if (seen.has(file))
       continue;
     seen.add(file);
@@ -1547,9 +1647,9 @@ function boundOnHandAddedNotice2(toolName, found) {
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync as existsSync3, mkdirSync as mkdirSync4, rmSync as rmSync3 } from "node:fs";
+import { existsSync as existsSync3, mkdirSync as mkdirSync6, rmSync as rmSync3 } from "node:fs";
 
-import { basename, isAbsolute, join as join7, relative, resolve as resolve2, sep } from "node:path";
+import { basename, isAbsolute, join as join8, relative, resolve as resolve2, sep } from "node:path";
 
 var COMMAND_TOOLS = new Set(["Bash", "PowerShell"]);
 
@@ -1614,14 +1714,14 @@ import {
   closeSync as closeSync2,
   fstatSync as fstatSync2,
   fchmodSync,
-  mkdirSync as mkdirSync3,
+  mkdirSync as mkdirSync5,
   openSync as openSync2,
-  readFileSync as readFileSync2,
+  readFileSync as readFileSync3,
   readSync as readSync2,
   writeFileSync as writeFileSync3,
   writeSync
 } from "node:fs";
-import { join as join6 } from "node:path";
+import { join as join7 } from "node:path";
 var LOG_FILE = "waiting.log";
 var LOG_MAX_BYTES = 256 * 1024;
 var TOOL_TEXT = /^[A-Za-z0-9_.:-]{1,64}$/;
@@ -1630,8 +1730,8 @@ var traces = new WeakMap;
 var safeTool = (tool) => typeof tool === "string" && TOOL_TEXT.test(tool) ? tool : undefined;
 function appendWaitingLog(dataDir, line) {
   try {
-    mkdirSync3(dataDir, { recursive: true, mode: 448 });
-    const path = join6(dataDir, LOG_FILE);
+    mkdirSync5(dataDir, { recursive: true, mode: 448 });
+    const path = join7(dataDir, LOG_FILE);
     const fd = openSync2(path, "a", 384);
     try {
       fchmodSync(fd, 384);
@@ -1645,7 +1745,7 @@ function appendWaitingLog(dataDir, line) {
   } catch {}
 }
 function rotate(path) {
-  const text = readFileSync2(path, "utf8");
+  const text = readFileSync3(path, "utf8");
   const tail = text.slice(Math.floor(text.length / 2));
   const cut = tail.indexOf(`
 `);
@@ -1657,8 +1757,8 @@ var SUMMARY_MAX2 = 80;
 var WAITING_GRACE_S = 60;
 var CLEAR_BUDGET_MS = 800;
 var NOTICE_BUDGET_MS = 5000;
-var waitingDir = (dataDir) => join7(dataDir, "waiting");
-var waitingPath = (dataDir, sessionId, agent) => join7(waitingDir(dataDir), agent === undefined ? `${sanitizeId(sessionId)}.json` : `${sanitizeId(sessionId)}~${sanitizeId(agent)}.json`);
+var waitingDir = (dataDir) => join8(dataDir, "waiting");
+var waitingPath = (dataDir, sessionId, agent) => join8(waitingDir(dataDir), agent === undefined ? `${sanitizeId(sessionId)}.json` : `${sanitizeId(sessionId)}~${sanitizeId(agent)}.json`);
 function redact(text) {
   return text.replace(/\b([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|\S+)/g, "$1=…").replace(/(--?[A-Za-z0-9_-]*(?:token|secret|passw(?:or)?d|key|auth)[A-Za-z0-9_-]*)(\s+)(\S+)/gi, "$1$2…").replace(/\b((?:proxy-)?authorization|cookie|x-api-key)\s*:\s*[^'"\n]*/gi, "$1: …").replace(/\b(bearer|basic)\s+[^\s'"…]+/gi, "$1 …").replace(/\b(\w+:\/\/)[^\s/@:]+:[^\s/@]+@/g, "$1…@").replace(/\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|glpat|xox[abpros]|hk|wt|hst|AKIA|ASIA|AIza|ya29|eyJ)[-_.A-Za-z0-9]{8,}/g, "…").replace(/[A-Fa-f0-9]{24,}/g, "…").replace(/(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[A-Za-z])[A-Za-z0-9+_-]{32,}={0,2}/g, "…");
 }
@@ -1702,7 +1802,7 @@ function readWait(deps, sessionId) {
   return readJson(waitingPath(deps.dataDir, sessionId));
 }
 function writeWait(deps, sessionId, file) {
-  mkdirSync4(waitingDir(deps.dataDir), { recursive: true, mode: 448 });
+  mkdirSync6(waitingDir(deps.dataDir), { recursive: true, mode: 448 });
   writeJsonAtomic(waitingPath(deps.dataDir, sessionId), file);
 }
 function log(deps, event, sessionId, status, options) {
@@ -1957,7 +2057,7 @@ function noteFailure(deps, sessionId, cls, at) {
     return;
   }
 }
-async function sessionStart(input, deps) {
+async function sessionStart(input, deps, chain = ancestors(process.ppid)) {
   const sessionId = sessionIdOf(input.session_id);
   if (sessionId === undefined)
     return "";
@@ -1965,10 +2065,17 @@ async function sessionStart(input, deps) {
   try {
     clearEnded(deps.dataDir, sessionId);
   } catch {}
+  recordSession(deps, sessionId, source, chain);
   try {
     pruneSessions(deps.dataDir, PRUNE_AFTER_MS2, sessionId, deps.now?.() ?? Date.now());
   } catch {}
   const twice = handAddedNotice2(handAdded(deps));
+  let carried = { kind: "none" };
+  try {
+    carried = recoverBinding(deps.dataDir, sessionId);
+  } catch {}
+  if (carried.kind === "lost")
+    return context("SessionStart", withLine(carried.text, twice));
   const state = loadState(deps.dataDir, sessionId);
   if (!state.wake) {
     const hint = resolveIdentity(undefined, findProjectFile(deps.cwd, readProjectFile)?.file, loadDepsConfig(deps));
@@ -2145,7 +2252,7 @@ async function run() {
   const home = homedir3();
   const dataDir = dataDirectory(env, home);
   try {
-    mkdirSync5(dataDir, { recursive: true, mode: 448 });
+    mkdirSync7(dataDir, { recursive: true, mode: 448 });
   } catch {}
   if (entry === "waiting-grace") {
     const session = sessionIdOf(process.argv[3]);

@@ -172,7 +172,7 @@ function pruneSessions(dataDir, maxAgeMs, keep, now = Date.now()) {
   return removed;
 }
 
-var VERSION = "0.4.3";
+var VERSION = "0.4.4";
 var CLIENT_VERSION = `gemini/${VERSION}`;
 var PLUGIN_HEADER = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -868,6 +868,15 @@ function recoverBinding(dataDir, sessionId, extraCandidates = [], now = new Date
   const text = plan === "taken_over" ? claimTakenOver(dataDir, sessionId, { now }) : claimIdentityLost(dataDir, sessionId, "wake_refused", { now });
   return text === undefined ? { kind: "none" } : { kind: "lost", text };
 }
+function notePreviousSession(dataDir, sessionId, previous, source, now = new Date) {
+  if (!previous || previous === sessionId)
+    return;
+  if (source !== "resume" && source !== "clear" && source !== "compact")
+    return;
+  updateState(dataDir, sessionId, (state) => {
+    state.previousSessionId = previous;
+  }, now);
+}
 
 function isRefusal(error) {
   return error instanceof HttpError && error.apiEnvelope === true && (error.status === 401 || error.status === 403 || error.status === 404);
@@ -1060,9 +1069,33 @@ function noteTurn(dataDir, sessionId, now = Date.now()) {
 }
 
 import { execFileSync } from "node:child_process";
+import { mkdirSync as mkdirSync3, readFileSync as readFileSync2 } from "node:fs";
 import { join as join4 } from "node:path";
 function pointerPath(dataDir, pid) {
   return join4(dataDir, "by-pid", `${pid}.json`);
+}
+function processStart(pid) {
+  if (process.platform === "win32")
+    return;
+  try {
+    const stat = readFileSync2(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const start = fields[19];
+    if (start && /^\d+$/.test(start))
+      return `proc:${start}`;
+  } catch {
+    try {
+      const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 1000
+      }).trim();
+      if (out.length > 0)
+        return `ps:${out}`;
+    } catch {
+      return;
+    }
+  }
+  return;
 }
 function parseProcessTable(text) {
   const table = new Map;
@@ -1113,6 +1146,38 @@ function processName(pid) {
   return process.platform === "win32" ? windowsProcesses().get(pid)?.name : undefined;
 }
 var SHIM_NAMES = new Set(["cmd.exe", "conhost.exe", "sh.exe", "bash.exe"]);
+function parentPid(pid) {
+  if (process.platform === "win32") {
+    const ppid = windowsProcesses().get(pid)?.ppid;
+    return ppid !== undefined && ppid > 0 ? ppid : undefined;
+  }
+  try {
+    const stat = readFileSync2(`/proc/${pid}/stat`, "utf8");
+    const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ppid = Number(after[1]);
+    return Number.isFinite(ppid) && ppid > 0 ? ppid : undefined;
+  } catch {
+    try {
+      const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 1000
+      });
+      const ppid = Number(out.trim());
+      return Number.isFinite(ppid) && ppid > 0 ? ppid : undefined;
+    } catch {
+      return;
+    }
+  }
+}
+function ancestors(start, depth = 6, parent = parentPid) {
+  const out = [];
+  let pid = start;
+  while (pid !== undefined && pid > 1 && out.length < depth) {
+    out.push(pid);
+    pid = parent(pid);
+  }
+  return out;
+}
 function claudePid(env, chain, nameOf = processName) {
   const fromEnv = Number(env.CLAUDE_PID);
   if (Number.isFinite(fromEnv) && fromEnv > 1)

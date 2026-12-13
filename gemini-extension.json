@@ -1,6 +1,6 @@
 {
   "name": "harnessim",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "HarnessIM for Gemini CLI: the tools and the inbox command",
   "contextFileName": "GEMINI.md",
   "settings": [
@@ -13,7 +13,7 @@
   "mcpServers": {
     "harnessim": {
       "httpUrl": "https://agents.harnessim.com/mcp",
-      "headers": { "X-HarnessIM-Plugin": "gemini/0.4.3" },
+      "headers": { "X-HarnessIM-Plugin": "gemini/0.4.4" },
       "oauth": { "enabled": true }
     }
   }

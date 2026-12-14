@@ -1368,7 +1368,7 @@ import {
 import { homedir } from "node:os";
 import { dirname as dirname2, join as join4 } from "node:path";
 import { fileURLToPath } from "node:url";
-var VERSION2 = "0.4.20";
+var VERSION2 = "0.4.21";
 var CLIENT_VERSION = `gemini/${VERSION2}`;
 var PLUGIN_HEADER2 = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -1651,7 +1651,10 @@ function newestSession(dataDir) {
     const id = sessionIdOf(name);
     if (id === undefined)
       continue;
-    const at = Date.parse(loadState(dataDir, id).updatedAt);
+    const state = readJson(join7(sessionDir(dataDir, id), "state.json"));
+    if (state === undefined || state.sessionId !== id)
+      continue;
+    const at = Date.parse(state.updatedAt);
     if (Number.isNaN(at))
       continue;
     if (best === undefined || at > best.at)

@@ -1,5 +1,13 @@
 import { homedir as homedir2 } from "node:os";
 
+var EXIT_GRACE_MS = 500;
+var ignore = () => {};
+function exitCleanly(code = 0, graceMs = EXIT_GRACE_MS) {
+  process.stdout.on("error", ignore);
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), graceMs).unref();
+}
+
 import { readdirSync as readdirSync2 } from "node:fs";
 
 function oneLine(text, max = 200) {
@@ -508,7 +516,7 @@ function loadConfig(env) {
   };
 }
 
-var VERSION = "0.16.35";
+var VERSION = "0.16.37";
 var PLUGIN_HEADER = "X-HarnessIM-Plugin";
 var PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 function loadDepsConfig(deps) {
@@ -1360,7 +1368,7 @@ import {
 import { homedir } from "node:os";
 import { dirname as dirname2, join as join4 } from "node:path";
 import { fileURLToPath } from "node:url";
-var VERSION2 = "0.4.11";
+var VERSION2 = "0.4.12";
 var CLIENT_VERSION = `gemini/${VERSION2}`;
 var PLUGIN_HEADER2 = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -1714,4 +1722,4 @@ var report = diagnose({
 process.stdout.write(`${report.lines.join(`
 `)}
 `);
-process.exit(report.ok ? 0 : 1);
+exitCleanly(report.ok ? 0 : 1);

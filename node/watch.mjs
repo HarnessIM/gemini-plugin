@@ -1,5 +1,13 @@
 import { homedir as homedir2 } from "node:os";
 
+var EXIT_GRACE_MS = 500;
+var ignore = () => {};
+function exitCleanly(code = 0, graceMs = EXIT_GRACE_MS) {
+  process.stdout.on("error", ignore);
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), graceMs).unref();
+}
+
 import {
   closeSync,
   existsSync as existsSync2,
@@ -179,7 +187,7 @@ function pruneSessions(dataDir, maxAgeMs, keep, now = Date.now()) {
   return removed;
 }
 
-var VERSION = "0.4.11";
+var VERSION = "0.4.12";
 var CLIENT_VERSION = `gemini/${VERSION}`;
 var PLUGIN_HEADER = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -806,7 +814,7 @@ function loadConfig(env) {
   };
 }
 
-var VERSION2 = "0.16.35";
+var VERSION2 = "0.16.37";
 var PLUGIN_HEADER2 = "X-HarnessIM-Plugin";
 var PRUNE_AFTER_MS2 = 7 * 24 * 60 * 60 * 1000;
 function loadDepsConfig(deps) {
@@ -2446,4 +2454,4 @@ if (id !== undefined && nonce !== undefined && nonce !== "") {
     await runWatcher({ deps, id, nonce, signal: controller.signal });
   } catch {}
 }
-process.exit(0);
+exitCleanly(0);

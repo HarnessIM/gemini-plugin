@@ -4,6 +4,14 @@ import { homedir as homedir3 } from "node:os";
 import { dirname as dirname4, join as join11 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
+var EXIT_GRACE_MS = 500;
+var ignore = () => {};
+function exitCleanly(code = 0, graceMs = EXIT_GRACE_MS) {
+  process.stdout.on("error", ignore);
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), graceMs).unref();
+}
+
 import { homedir as homedir2 } from "node:os";
 
 var DEFAULT_BACKOFF = {
@@ -512,7 +520,7 @@ function loadConfig(env) {
   };
 }
 
-var VERSION = "0.16.35";
+var VERSION = "0.16.37";
 var PLUGIN_HEADER = "X-HarnessIM-Plugin";
 var PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 function loadDepsConfig(deps) {
@@ -1591,7 +1599,7 @@ import {
 import { homedir } from "node:os";
 import { dirname as dirname2, join as join5 } from "node:path";
 import { fileURLToPath } from "node:url";
-var VERSION2 = "0.4.11";
+var VERSION2 = "0.4.12";
 var CLIENT_VERSION = `gemini/${VERSION2}`;
 var PLUGIN_HEADER2 = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -2991,16 +2999,13 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf8");
 }
 function finish(out) {
-  const done = () => process.exit(0);
-  if (out === "")
-    done();
-  const timer = setTimeout(done, 200);
-  timer.unref();
-  process.stdout.write(`${out}
-`, done);
+  if (out !== "")
+    process.stdout.write(`${out}
+`);
+  exitCleanly(0);
 }
-process.on("uncaughtException", () => process.exit(0));
-process.on("unhandledRejection", () => process.exit(0));
+process.on("uncaughtException", () => exitCleanly(0));
+process.on("unhandledRejection", () => exitCleanly(0));
 var entry = process.argv[2] ?? "";
 var limit = HARD_LIMIT_MS[entry];
 if (limit !== undefined)

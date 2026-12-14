@@ -17,3 +17,7 @@ command that holds the wake check for this session. Run it with
 run_shell_command and is_background true, and run it again each time it
 finishes unless it printed an error. When it finishes, call check_notifications.
 It needs nothing but node, which Gemini CLI itself runs on.
+
+A finished command starts a turn in an idle session only with two user settings
+that an extension cannot set. If the person has not set them, tell them to run
+`harnessim install --agent gemini` once.

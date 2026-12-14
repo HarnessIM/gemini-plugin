@@ -1599,7 +1599,7 @@ import {
 import { homedir } from "node:os";
 import { dirname as dirname2, join as join5 } from "node:path";
 import { fileURLToPath } from "node:url";
-var VERSION2 = "0.4.14";
+var VERSION2 = "0.4.15";
 var CLIENT_VERSION = `gemini/${VERSION2}`;
 var PLUGIN_HEADER2 = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -2279,6 +2279,17 @@ function ownLine(shown, typed) {
     return false;
   return flatten(shown) === flatten(typed) || shown.includes("…");
 }
+var OWN_TAIL_MIN = 8;
+function ownTail(shown, typed) {
+  const verdict = compareShown(shown, typed);
+  if (verdict === "empty" || verdict === "ours" || verdict === "extra")
+    return false;
+  const flat = flatten(shown);
+  return flat.length >= OWN_TAIL_MIN && flatten(typed).endsWith(flat);
+}
+function clearable(shown, typed) {
+  return ownLine(shown, typed) || ownTail(shown, typed);
+}
 function classifyPane(text) {
   const lines = text.split(`
 `).map((line) => line.replace(/\s+$/, "")).filter((line) => line.trim() !== "").slice(-TAIL_LINES);
@@ -2295,35 +2306,60 @@ function classifyPane(text) {
   const first = (prompt?.[2] ?? "").trim();
   const rows = prompt === null ? [] : wrappedRows(lines, at);
   const raw = [first, ...rows].join(" ").trim();
-  const input = raw === PANE_MARKERS.placeholder ? "" : raw;
-  if (PANE_MARKERS.busy.some((marker) => tail.includes(marker)))
-    return { state: "busy", input, lines: lines.length };
+  const holder = raw === PANE_MARKERS.placeholder;
+  const input = holder ? "" : raw;
+  const esc = PANE_MARKERS.busy.some((marker) => tail.includes(marker));
+  if (esc)
+    return { state: "busy", input, lines: lines.length, holder, esc };
   if (prompt === null)
     return {
       state: "unknown",
       input,
       lines: lines.length,
-      why: "no_prompt_line"
+      why: "no_prompt_line",
+      holder,
+      esc
     };
   if (!PANE_MARKERS.idleMarks.includes(prompt[1] ?? ""))
     return {
       state: "unknown",
       input,
       lines: lines.length,
-      why: "prompt_mark_unknown"
+      why: "prompt_mark_unknown",
+      holder,
+      esc
     };
   if (prompt[1] === "*" && raw === "")
     return {
       state: "unknown",
       input,
       lines: lines.length,
-      why: "prompt_mark_unknown"
+      why: "prompt_mark_unknown",
+      holder,
+      esc
     };
   return {
     state: input === "" ? "idle" : "typing",
     input,
-    lines: lines.length
+    lines: lines.length,
+    holder,
+    esc
   };
+}
+function promptClass(seen, text) {
+  if (seen.state === "unknown")
+    return "unknown";
+  if (seen.input === "")
+    return seen.holder === true ? "placeholder" : "empty";
+  const verdict = compareShown(seen.input, text);
+  if (verdict === "extra")
+    return "extra";
+  if (verdict === "ours")
+    return ownLine(seen.input, text) ? "own" : "own_prefix";
+  if (ownTail(seen.input, text))
+    return "own_tail";
+  const flat = flatten(seen.input);
+  return flat !== "" && flatten(text).startsWith(flat) ? "own_prefix" : "unknown";
 }
 function sanitizeWake(text) {
   const flat = text.replace(CONTROL, " ").replace(/\s+/g, " ").trim();
@@ -2357,30 +2393,55 @@ function phaseAllows(ports, screen) {
     return true;
   return seen.phase === "busy" && screen === "idle" && ports.now() - seen.at >= STALE_BUSY_MS;
 }
-async function undoTyped(pane, ports, text) {
+function trace(ports, attempt, seen, text, act) {
+  if (ports.trace === undefined)
+    return;
+  try {
+    const phase = ports.phase();
+    const age = phase === undefined ? "none" : String(Math.max(0, ports.now() - phase.at));
+    const cls = seen === undefined ? "unknown" : promptClass(seen, text);
+    const length = seen === undefined ? 0 : seen.input.length;
+    const esc = seen?.esc === true ? "yes" : "no";
+    ports.trace(`a${attempt} phase=${phase?.phase ?? "none"} prompt=${cls} len=${length} esc=${esc} age=${age} act=${act}`);
+  } catch {}
+}
+var MAX_CLEARS = 3;
+var CLEAR_ROUNDS = 4;
+async function undoTyped(pane, ports, text, attempt) {
   const seen = await look(pane, ports);
   if (!seen || seen.state !== "typing")
-    return false;
-  if (!ownLine(seen.input, text))
-    return false;
-  await keys(pane, ports, "C-e", "C-u");
-  return true;
+    return "gone";
+  if (!clearable(seen.input, text))
+    return "gone";
+  let after;
+  for (let round = 0;round < CLEAR_ROUNDS; round += 1) {
+    await keys(pane, ports, "C-e", "C-u");
+    await ports.wait(VERIFY_POLL_MS);
+    after = await look(pane, ports);
+    if (after === undefined || after.state !== "typing" || !clearable(after.input, text))
+      break;
+  }
+  const stuck = after !== undefined && after.state === "typing" && clearable(after.input, text);
+  trace(ports, attempt, after, text, stuck ? "kept" : "cleared");
+  return stuck ? "stuck" : "cleared";
 }
 async function echoOf(pane, ports, text) {
   let shown = "empty";
+  let latest;
   for (let spent = 0;spent <= ECHO_MS; spent += VERIFY_POLL_MS) {
     const seen = await look(pane, ports);
     if (seen === undefined)
-      return "gone";
+      return { verdict: "gone" };
+    latest = seen;
     if (seen.state === "typing") {
       shown = compareShown(seen.input, text);
       if (shown !== "empty")
-        return shown;
+        return { verdict: shown, seen };
     } else if (seen.state !== "idle")
-      return "changed";
+      return { verdict: "changed", seen };
     await ports.wait(VERIFY_POLL_MS);
   }
-  return shown;
+  return latest === undefined ? { verdict: shown } : { verdict: shown, seen: latest };
 }
 async function started(pane, ports, since) {
   for (let spent = 0;spent <= VERIFY_MS; spent += VERIFY_POLL_MS) {
@@ -2394,8 +2455,11 @@ async function started(pane, ports, since) {
   }
   return false;
 }
-async function waitReady(pane, ports, deadline, text) {
+async function waitReady(pane, ports, deadline, text, attempt) {
   let last = "timeout";
+  let clears = 0;
+  let noUndo;
+  let noted = "";
   for (;; ) {
     if (ports.cancelled?.())
       return { kind: "stop", reason: "cancelled" };
@@ -2404,24 +2468,47 @@ async function waitReady(pane, ports, deadline, text) {
       return { kind: "stop", reason: "pane" };
     if (seen.state === "idle" && phaseAllows(ports, seen.state))
       return { kind: "ready" };
-    if (seen.state === "typing" && ownLine(seen.input, text) && await undoTyped(pane, ports, text)) {
-      if (ports.now() >= deadline)
-        return { kind: "stop", reason: "screen_typing" };
-      await ports.wait(VERIFY_POLL_MS);
-      continue;
+    if (seen.state === "typing" && noUndo === undefined && clearable(seen.input, text)) {
+      if (clears >= MAX_CLEARS)
+        noUndo = "own_line_returns";
+      else {
+        const undone = await undoTyped(pane, ports, text, attempt);
+        if (undone === "cleared") {
+          clears += 1;
+          if (ports.now() >= deadline) {
+            trace(ports, attempt, seen, text, "gave_up");
+            return { kind: "stop", reason: "screen_typing" };
+          }
+          await ports.wait(VERIFY_POLL_MS);
+          continue;
+        }
+        if (undone === "stuck")
+          noUndo = "undo_failed";
+      }
     }
-    last = seen.state === "idle" ? `phase_${ports.phase()?.phase ?? "unknown"}` : seen.state === "unknown" ? `screen_unknown:${seen.why ?? "no_prompt_line"}:lines_${seen.lines}` : `screen_${seen.state}`;
-    if (ports.now() >= deadline)
+    last = seen.state === "idle" ? `phase_${ports.phase()?.phase ?? "unknown"}` : seen.state === "unknown" ? `screen_unknown:${seen.why ?? "no_prompt_line"}:lines_${seen.lines}` : seen.state === "typing" && noUndo !== undefined ? noUndo : `screen_${seen.state}`;
+    const key = `${ports.phase()?.phase ?? "none"}|${promptClass(seen, text)}|${seen.input.length}|${seen.esc === true}|${seen.state}`;
+    if (key !== noted) {
+      noted = key;
+      trace(ports, attempt, seen, text, "kept");
+    }
+    if (ports.now() >= deadline) {
+      trace(ports, attempt, seen, text, "gave_up");
       return { kind: "stop", reason: last };
+    }
     await ports.wait(POLL_MS);
   }
 }
-async function submit(pane, text, ports) {
+async function submit(pane, text, ports, attempt) {
   const again = await look(pane, ports);
-  if (!again || again.state !== "idle")
+  if (!again || again.state !== "idle") {
+    trace(ports, attempt, again, text, "kept");
     return { kind: "aborted", reason: "changed" };
+  }
   await literal(pane, ports, text);
-  const shown = await echoOf(pane, ports, text);
+  const echo = await echoOf(pane, ports, text);
+  const shown = echo.verdict;
+  trace(ports, attempt, echo.seen, text, "typed");
   if (shown === "extra" || shown === "other")
     return { kind: "kept", reason: "typed_text_not_ours" };
   if (shown === "gone" || shown === "changed")
@@ -2429,16 +2516,19 @@ async function submit(pane, text, ports) {
   if (shown === "empty")
     return { kind: "kept", reason: "typed_not_shown" };
   if (!phaseAllows(ports, "idle")) {
-    await undoTyped(pane, ports, text);
+    await undoTyped(pane, ports, text, attempt);
     return { kind: "aborted", reason: "phase_changed" };
   }
   const last = await look(pane, ports);
-  if (!last || last.state !== "typing" || compareShown(last.input, text) !== "ours")
+  if (!last || last.state !== "typing" || compareShown(last.input, text) !== "ours") {
+    trace(ports, attempt, last, text, "kept");
     return { kind: "aborted", reason: "changed" };
+  }
   const since = ports.phase()?.at ?? 0;
+  trace(ports, attempt, last, text, "enter");
   await keys(pane, ports, "Enter");
   if (!await started(pane, ports, since)) {
-    await undoTyped(pane, ports, text);
+    await undoTyped(pane, ports, text, attempt);
     return { kind: "failed", since };
   }
   return { kind: "delivered" };
@@ -2459,10 +2549,10 @@ async function injectWake(pane, rawText, ports) {
       await ports.wait(RETRY_GAP_MS);
     if (pressedAt !== undefined && (ports.phase()?.at ?? 0) > pressedAt)
       return { delivered: true };
-    const ready = await waitReady(pane, ports, deadline, text);
+    const ready = await waitReady(pane, ports, deadline, text, attempt);
     if (ready.kind === "stop")
       return refused(ready.reason);
-    const done = await submit(pane, text, ports);
+    const done = await submit(pane, text, ports, attempt);
     if (done.kind === "delivered")
       return { delivered: true };
     if (done.kind === "kept")
@@ -2783,7 +2873,11 @@ async function runWatcher(options) {
     ]);
     return shown.ok && shown.out.trim() === record.pane;
   });
-  const inject = options.inject ?? ((text) => injectWake(record.pane, text, { ...ports, run }).catch(() => ({ delivered: false, reason: "error" })));
+  const inject = options.inject ?? ((text) => injectWake(record.pane, text, {
+    ...ports,
+    run,
+    trace: (line) => logWake(deps, "WakeTrace", id, line)
+  }).catch(() => ({ delivered: false, reason: "error" })));
   const guard = setInterval(() => {
     paneAlive().then((alive) => {
       if (!alive)

@@ -187,7 +187,7 @@ function pruneSessions(dataDir, maxAgeMs, keep, now = Date.now()) {
   return removed;
 }
 
-var VERSION = "0.4.12";
+var VERSION = "0.4.13";
 var CLIENT_VERSION = `gemini/${VERSION}`;
 var PLUGIN_HEADER = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -289,7 +289,7 @@ var TAIL_LINES = 12;
 var PANE_MARKERS = {
   promptLine: /^\s*(?:│\s*)?([>!*])(?:\s(.*?))?\s*(?:│\s*)?$/,
   placeholder: "Type your message or @path/to/file",
-  idleMark: ">",
+  idleMarks: [">", "*"],
   busy: ["esc to cancel"],
   dialog: [
     "Allow once",
@@ -308,17 +308,40 @@ function classifyPane(text) {
   const tail = lines.join(`
 `);
   if (PANE_MARKERS.dialog.some((marker) => tail.includes(marker)))
-    return { state: "dialog", input: "" };
+    return { state: "dialog", input: "", lines: lines.length };
   let prompt = null;
   for (let index = lines.length - 1;index >= 0 && prompt === null; index -= 1)
     prompt = (lines[index] ?? "").match(PANE_MARKERS.promptLine);
   const raw = (prompt?.[2] ?? "").trim();
   const input = raw === PANE_MARKERS.placeholder ? "" : raw;
   if (PANE_MARKERS.busy.some((marker) => tail.includes(marker)))
-    return { state: "busy", input };
-  if (prompt === null || prompt[1] !== PANE_MARKERS.idleMark)
-    return { state: "unknown", input };
-  return { state: input === "" ? "idle" : "typing", input };
+    return { state: "busy", input, lines: lines.length };
+  if (prompt === null)
+    return {
+      state: "unknown",
+      input,
+      lines: lines.length,
+      why: "no_prompt_line"
+    };
+  if (!PANE_MARKERS.idleMarks.includes(prompt[1] ?? ""))
+    return {
+      state: "unknown",
+      input,
+      lines: lines.length,
+      why: "prompt_mark_unknown"
+    };
+  if (prompt[1] === "*" && raw === "")
+    return {
+      state: "unknown",
+      input,
+      lines: lines.length,
+      why: "prompt_mark_unknown"
+    };
+  return {
+    state: input === "" ? "idle" : "typing",
+    input,
+    lines: lines.length
+  };
 }
 function sanitizeWake(text) {
   const flat = text.replace(CONTROL, " ").replace(/\s+/g, " ").trim();
@@ -381,7 +404,7 @@ async function waitReady(pane, ports, deadline) {
       return { kind: "stop", reason: "pane" };
     if (seen.state === "idle" && phaseAllows(ports, seen.state))
       return { kind: "ready" };
-    last = seen.state === "idle" ? `phase_${ports.phase()?.phase ?? "unknown"}` : `screen_${seen.state}`;
+    last = seen.state === "idle" ? `phase_${ports.phase()?.phase ?? "unknown"}` : seen.state === "unknown" ? `screen_unknown:${seen.why ?? "no_prompt_line"}:lines_${seen.lines}` : `screen_${seen.state}`;
     if (ports.now() >= deadline)
       return { kind: "stop", reason: last };
     await ports.wait(POLL_MS);

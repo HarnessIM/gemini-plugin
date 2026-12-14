@@ -7,7 +7,7 @@
             "name": "harnessim-session-start",
             "type": "command",
             "command": "node \"${extensionPath}${/}node${/}hook.mjs\" session-start",
-            "timeout": 8000
+            "timeout": 10000
           }
         ]
       }
@@ -19,7 +19,7 @@
             "name": "harnessim-prompt",
             "type": "command",
             "command": "node \"${extensionPath}${/}node${/}hook.mjs\" prompt-submit",
-            "timeout": 4000
+            "timeout": 10000
           }
         ]
       }
@@ -31,7 +31,7 @@
             "name": "harnessim-after-tool",
             "type": "command",
             "command": "node \"${extensionPath}${/}node${/}hook.mjs\" after-tool",
-            "timeout": 5000
+            "timeout": 10000
           }
         ]
       }
@@ -43,7 +43,7 @@
             "name": "harnessim-after-agent",
             "type": "command",
             "command": "node \"${extensionPath}${/}node${/}hook.mjs\" after-agent",
-            "timeout": 3000
+            "timeout": 10000
           }
         ]
       }
@@ -55,7 +55,7 @@
             "name": "harnessim-waiting",
             "type": "command",
             "command": "node \"${extensionPath}${/}node${/}hook.mjs\" notification",
-            "timeout": 3000
+            "timeout": 10000
           }
         ]
       }
@@ -67,7 +67,7 @@
             "name": "harnessim-session-end",
             "type": "command",
             "command": "node \"${extensionPath}${/}node${/}hook.mjs\" session-end",
-            "timeout": 2000
+            "timeout": 10000
           }
         ]
       }

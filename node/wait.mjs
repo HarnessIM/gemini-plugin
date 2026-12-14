@@ -187,7 +187,7 @@ function pruneSessions(dataDir, maxAgeMs, keep, now = Date.now()) {
   return removed;
 }
 
-var VERSION = "0.4.15";
+var VERSION = "0.4.16";
 var CLIENT_VERSION = `gemini/${VERSION}`;
 var PLUGIN_HEADER = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -1468,6 +1468,33 @@ function monitorWriters(write, now = Date.now) {
   };
 }
 
+function observed(fetchImpl, onCheck, now, aborted) {
+  return async (url, init) => {
+    if (!/\/wake(\?|$)/.test(url))
+      return fetchImpl(url, init);
+    const startedAt = now();
+    const since = /[?&]since=/.test(url) ? "present" : "none";
+    const done = (out) => onCheck({ out, since, ms: now() - startedAt });
+    let response;
+    try {
+      response = await fetchImpl(url, init);
+    } catch (error) {
+      done(aborted() ? "aborted" : "error");
+      throw error;
+    }
+    if (!response.ok) {
+      done("error");
+      return response;
+    }
+    try {
+      const body = await response.clone().json();
+      done(body.new === true ? "wake" : "empty");
+    } catch {
+      done("error");
+    }
+    return response;
+  };
+}
 function sessionEnv(env, sessionId) {
   return {
     ...env,
@@ -1501,7 +1528,13 @@ async function holdForLine(run, onLine) {
     onLine(line);
     stop();
   };
-  const client = geminiDeps(run.deps);
+  const base = geminiDeps(run.deps);
+  const baseFetch = base.fetch;
+  const onCheck = run.onCheck;
+  const client = onCheck === undefined || baseFetch === undefined ? base : {
+    ...base,
+    fetch: observed(baseFetch, onCheck, () => base.now?.() ?? Date.now(), () => own.signal.aborted)
+  };
   try {
     await runLoop({
       ...client,

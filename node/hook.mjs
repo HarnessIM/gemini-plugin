@@ -1599,7 +1599,7 @@ import {
 import { homedir } from "node:os";
 import { dirname as dirname2, join as join5 } from "node:path";
 import { fileURLToPath } from "node:url";
-var VERSION2 = "0.4.15";
+var VERSION2 = "0.4.16";
 var CLIENT_VERSION = `gemini/${VERSION2}`;
 var PLUGIN_HEADER2 = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -2622,6 +2622,33 @@ function monitorWriters(write, now = Date.now) {
   };
 }
 
+function observed(fetchImpl, onCheck, now, aborted) {
+  return async (url, init) => {
+    if (!/\/wake(\?|$)/.test(url))
+      return fetchImpl(url, init);
+    const startedAt = now();
+    const since = /[?&]since=/.test(url) ? "present" : "none";
+    const done = (out) => onCheck({ out, since, ms: now() - startedAt });
+    let response;
+    try {
+      response = await fetchImpl(url, init);
+    } catch (error) {
+      done(aborted() ? "aborted" : "error");
+      throw error;
+    }
+    if (!response.ok) {
+      done("error");
+      return response;
+    }
+    try {
+      const body = await response.clone().json();
+      done(body.new === true ? "wake" : "empty");
+    } catch {
+      done("error");
+    }
+    return response;
+  };
+}
 function sessionEnv(env, sessionId) {
   return {
     ...env,
@@ -2655,7 +2682,13 @@ async function holdForLine(run, onLine) {
     onLine(line);
     stop();
   };
-  const client = geminiDeps(run.deps);
+  const base = geminiDeps(run.deps);
+  const baseFetch = base.fetch;
+  const onCheck = run.onCheck;
+  const client = onCheck === undefined || baseFetch === undefined ? base : {
+    ...base,
+    fetch: observed(baseFetch, onCheck, () => base.now?.() ?? Date.now(), () => own.signal.aborted)
+  };
   try {
     await runLoop({
       ...client,
@@ -2840,6 +2873,9 @@ function ensureWatcher(deps, sessionId, start) {
   }
 }
 var GUARD_MS = 30000;
+var BEAT_MS = 5000;
+var STALL_STEP_MS = 15000;
+var STALL_POLL_MS = 90000;
 async function runWatcher(options) {
   const { deps, id, nonce } = options;
   const record = readWatcher(deps.dataDir, id);
@@ -2893,8 +2929,34 @@ async function runWatcher(options) {
     logWake(deps, "WatcherSend", id, status);
   };
   const mine = () => readWatcher(deps.dataDir, id)?.nonce === nonce;
+  let step = "start";
+  let stepAt = now();
+  let stallTold = false;
+  const enter = (name) => {
+    beat();
+    step = name;
+    stepAt = now();
+    stallTold = false;
+  };
+  const pulse = setInterval(() => {
+    beat();
+    const spent = now() - stepAt;
+    const limit = options.stallMs ?? (step === "poll" ? STALL_POLL_MS : STALL_STEP_MS);
+    if (!stallTold && spent >= limit) {
+      stallTold = true;
+      logWake(deps, "WatcherStall", id, `step=${step} ms=${spent}`);
+    }
+  }, options.beatMs ?? BEAT_MS);
+  pulse.unref?.();
+  let polls = 0;
+  const onCheck = (event) => {
+    polls += 1;
+    logWake(deps, "WatcherPoll", id, `a${polls} out=${event.out} since=${event.since} ms=${event.ms}`);
+  };
   const typeOrKeep = async (text) => {
+    enter("send");
     const result = await inject(text);
+    enter("sent");
     if (result.delivered) {
       note("typed");
       return;
@@ -2906,8 +2968,10 @@ async function runWatcher(options) {
     while (!own.signal.aborted) {
       if (!mine() || isEnded(deps.dataDir, id))
         break;
-      beat();
-      if (!await paneAlive())
+      enter("pane");
+      const alive = await paneAlive();
+      enter("pending");
+      if (!alive)
         break;
       if (hasPending(deps.dataDir, id)) {
         const phase = readPhase(deps.dataDir, id)?.phase;
@@ -2915,13 +2979,16 @@ async function runWatcher(options) {
         if (owed !== undefined)
           await typeOrKeep(owed);
       }
+      enter("poll");
       const line = await waitForLine({
         deps,
         sessionId: id,
         signal: own.signal,
         tick: beat,
+        onCheck,
         ...options.sleep === undefined ? {} : { sleep: options.sleep }
       });
+      enter("polled");
       if (line === undefined)
         break;
       lastLogged = "";
@@ -2929,6 +2996,7 @@ async function runWatcher(options) {
     }
   } finally {
     clearInterval(guard);
+    clearInterval(pulse);
     options.signal.removeEventListener("abort", stopOwn);
     changeWatcher(deps.dataDir, id, (value) => {
       if (value.nonce !== nonce)

@@ -1599,7 +1599,7 @@ import {
 import { homedir } from "node:os";
 import { dirname as dirname2, join as join5 } from "node:path";
 import { fileURLToPath } from "node:url";
-var VERSION2 = "0.4.16";
+var VERSION2 = "0.4.17";
 var CLIENT_VERSION = `gemini/${VERSION2}`;
 var PLUGIN_HEADER2 = "X-HarnessIM-Plugin";
 var SESSION_START_BUDGET_MS = 4000;
@@ -2218,6 +2218,9 @@ var RETRY_GAP_MS = 2000;
 var MAX_TEXT = 399;
 var STALE_BUSY_MS = 300000;
 var TAIL_LINES = 12;
+var ENTER_GAPS_MS = [1500, 3000, 6000];
+var SETTLE_GAP_MS = 150;
+var SETTLE_MAX_MS = 2000;
 var PANE_MARKERS = {
   promptLine: /^\s*(?:│\s*)?([>!*])(?:\s(.*?))?\s*(?:│\s*)?$/,
   placeholder: "Type your message or @path/to/file",
@@ -2393,7 +2396,7 @@ function phaseAllows(ports, screen) {
     return true;
   return seen.phase === "busy" && screen === "idle" && ports.now() - seen.at >= STALE_BUSY_MS;
 }
-function trace(ports, attempt, seen, text, act) {
+function trace(ports, attempt, seen, text, act, detail) {
   if (ports.trace === undefined)
     return;
   try {
@@ -2402,7 +2405,7 @@ function trace(ports, attempt, seen, text, act) {
     const cls = seen === undefined ? "unknown" : promptClass(seen, text);
     const length = seen === undefined ? 0 : seen.input.length;
     const esc = seen?.esc === true ? "yes" : "no";
-    ports.trace(`a${attempt} phase=${phase?.phase ?? "none"} prompt=${cls} len=${length} esc=${esc} age=${age} act=${act}`);
+    ports.trace(`a${attempt} phase=${phase?.phase ?? "none"} prompt=${cls} len=${length} esc=${esc} age=${age} act=${act}${detail === undefined ? "" : ` ${detail}`}`);
   } catch {}
 }
 var MAX_CLEARS = 3;
@@ -2455,7 +2458,53 @@ async function started(pane, ports, since) {
   }
   return false;
 }
-async function waitReady(pane, ports, deadline, text, attempt) {
+async function turnStarted(pane, ports, since, ms) {
+  for (let spent = 0;spent <= ms; spent += VERIFY_POLL_MS) {
+    const seenPhase = ports.phase();
+    if (seenPhase !== undefined && seenPhase.at > since)
+      return true;
+    const seen = await look(pane, ports);
+    if (seen && (seen.state === "busy" || seen.state === "dialog"))
+      return true;
+    await ports.wait(VERIFY_POLL_MS);
+  }
+  return false;
+}
+async function retryEnter(pane, ports, text, attempt, since, lead) {
+  const gaps = lead ? [0, ENTER_GAPS_MS[0], ENTER_GAPS_MS[1]] : ENTER_GAPS_MS;
+  for (let round = 1;round <= gaps.length; round += 1) {
+    if (await turnStarted(pane, ports, since, gaps[round - 1] ?? 0))
+      return "delivered";
+    if (ports.cancelled?.())
+      return "gone";
+    const seen = await look(pane, ports);
+    if (seen && (seen.state === "busy" || seen.state === "dialog"))
+      return "delivered";
+    if (!seen || seen.state !== "typing" || seen.esc === true || !ownLine(seen.input, text) || ports.phase()?.phase !== "idle")
+      return "gone";
+    trace(ports, attempt, seen, text, "enter_retry", `n=${round}`);
+    await keys(pane, ports, "Enter");
+  }
+  if (await turnStarted(pane, ports, since, VERIFY_MS))
+    return "delivered";
+  trace(ports, attempt, await look(pane, ports), text, "submit_stuck");
+  return "stuck";
+}
+async function settle(pane, ports, text, attempt) {
+  const began = ports.now();
+  let before = await look(pane, ports);
+  let after = before;
+  while (ports.now() - began < SETTLE_MAX_MS) {
+    await ports.wait(SETTLE_GAP_MS);
+    after = await look(pane, ports);
+    if (before?.state === "typing" && after?.state === "typing" && before.input === after.input && ownLine(after.input, text))
+      break;
+    before = after;
+  }
+  trace(ports, attempt, after, text, "settle", `ms=${ports.now() - began}`);
+}
+async function waitReady(pane, ports, deadline, text, attempt, earlier) {
+  const lines = [text, ...earlier];
   let last = "timeout";
   let clears = 0;
   let noUndo;
@@ -2468,11 +2517,15 @@ async function waitReady(pane, ports, deadline, text, attempt) {
       return { kind: "stop", reason: "pane" };
     if (seen.state === "idle" && phaseAllows(ports, seen.state))
       return { kind: "ready" };
-    if (seen.state === "typing" && noUndo === undefined && clearable(seen.input, text)) {
+    const whole = seen.state === "typing" ? lines.find((line) => ownLine(seen.input, line)) : undefined;
+    if (whole !== undefined && ports.phase()?.phase === "idle")
+      return { kind: "own", text: whole };
+    const owned = seen.state === "typing" && noUndo === undefined ? lines.find((line) => clearable(seen.input, line)) : undefined;
+    if (owned !== undefined) {
       if (clears >= MAX_CLEARS)
         noUndo = "own_line_returns";
       else {
-        const undone = await undoTyped(pane, ports, text, attempt);
+        const undone = await undoTyped(pane, ports, owned, attempt);
         if (undone === "cleared") {
           clears += 1;
           if (ports.now() >= deadline) {
@@ -2515,6 +2568,7 @@ async function submit(pane, text, ports, attempt) {
     return { kind: "aborted", reason: "changed" };
   if (shown === "empty")
     return { kind: "kept", reason: "typed_not_shown" };
+  await settle(pane, ports, text, attempt);
   if (!phaseAllows(ports, "idle")) {
     await undoTyped(pane, ports, text, attempt);
     return { kind: "aborted", reason: "phase_changed" };
@@ -2527,13 +2581,16 @@ async function submit(pane, text, ports, attempt) {
   const since = ports.phase()?.at ?? 0;
   trace(ports, attempt, last, text, "enter");
   await keys(pane, ports, "Enter");
-  if (!await started(pane, ports, since)) {
-    await undoTyped(pane, ports, text, attempt);
-    return { kind: "failed", since };
-  }
-  return { kind: "delivered" };
+  if (await started(pane, ports, since))
+    return { kind: "delivered" };
+  const retried = await retryEnter(pane, ports, text, attempt, since, false);
+  if (retried === "delivered")
+    return { kind: "delivered" };
+  if (retried === "stuck")
+    return { kind: "kept", reason: "submit_stuck" };
+  return { kind: "aborted", reason: "changed", since };
 }
-async function injectWake(pane, rawText, ports) {
+async function injectWake(pane, rawText, ports, earlier = []) {
   if (!PANE_ID.test(pane))
     return refused("pane");
   const text = sanitizeWake(rawText);
@@ -2541,6 +2598,7 @@ async function injectWake(pane, rawText, ports) {
     return refused("text");
   if (LEADING_SPECIAL.test(text) || LEADING_SPECIAL.test(rawText.trimStart()))
     return refused("leading");
+  const before = earlier.map(sanitizeWake).filter((line) => line !== "");
   const deadline = ports.now() + GIVE_UP_MS;
   let last = "exhausted";
   let pressedAt;
@@ -2549,17 +2607,27 @@ async function injectWake(pane, rawText, ports) {
       await ports.wait(RETRY_GAP_MS);
     if (pressedAt !== undefined && (ports.phase()?.at ?? 0) > pressedAt)
       return { delivered: true };
-    const ready = await waitReady(pane, ports, deadline, text, attempt);
+    const ready = await waitReady(pane, ports, deadline, text, attempt, before);
     if (ready.kind === "stop")
       return refused(ready.reason);
+    if (ready.kind === "own") {
+      const since = ports.phase()?.at ?? 0;
+      const retried = await retryEnter(pane, ports, ready.text, attempt, since, true);
+      if (retried === "delivered")
+        return { delivered: true };
+      if (retried === "stuck")
+        return refused("submit_stuck");
+      last = "changed";
+      continue;
+    }
     const done = await submit(pane, text, ports, attempt);
     if (done.kind === "delivered")
       return { delivered: true };
     if (done.kind === "kept")
       return refused(done.reason);
-    if (done.kind === "failed")
+    if (done.since !== undefined)
       pressedAt = done.since;
-    last = done.kind === "failed" ? "submit_unconfirmed" : done.reason;
+    last = done.reason;
   }
   return refused(last);
 }
@@ -2876,6 +2944,8 @@ var GUARD_MS = 30000;
 var BEAT_MS = 5000;
 var STALL_STEP_MS = 15000;
 var STALL_POLL_MS = 90000;
+var MAX_UNSENT = 3;
+var UNSENT_MAX_AGE_MS = 600000;
 async function runWatcher(options) {
   const { deps, id, nonce } = options;
   const record = readWatcher(deps.dataDir, id);
@@ -2909,11 +2979,11 @@ async function runWatcher(options) {
     ]);
     return shown.ok && shown.out.trim() === record.pane;
   });
-  const inject = options.inject ?? ((text) => injectWake(record.pane, text, {
+  const inject = options.inject ?? ((text, earlier) => injectWake(record.pane, text, {
     ...ports,
     run,
     trace: (line) => logWake(deps, "WakeTrace", id, line)
-  }).catch(() => ({ delivered: false, reason: "error" })));
+  }, earlier).catch(() => ({ delivered: false, reason: "error" })));
   const guard = setInterval(() => {
     paneAlive().then((alive) => {
       if (!alive)
@@ -2951,15 +3021,30 @@ async function runWatcher(options) {
   let polls = 0;
   const onCheck = (event) => {
     polls += 1;
+    if (step === "poll") {
+      stepAt = now();
+      stallTold = false;
+    }
     logWake(deps, "WatcherPoll", id, `a${polls} out=${event.out} since=${event.since} ms=${event.ms}`);
   };
+  const unsent = [];
   const typeOrKeep = async (text) => {
     enter("send");
-    const result = await inject(text);
+    const fresh = unsent.filter((line) => now() - line.at < UNSENT_MAX_AGE_MS);
+    unsent.length = 0;
+    unsent.push(...fresh);
+    const result = await inject(text, fresh.map((line) => line.text));
     enter("sent");
     if (result.delivered) {
+      unsent.length = 0;
       note("typed");
       return;
+    }
+    if (result.reason === "submit_stuck") {
+      const kept = unsent.filter((line) => line.text !== text);
+      kept.push({ text, at: now() });
+      unsent.length = 0;
+      unsent.push(...kept.slice(-MAX_UNSENT));
     }
     recordPending(deps.dataDir, id, text, now());
     note(`pending:${result.reason}`);
